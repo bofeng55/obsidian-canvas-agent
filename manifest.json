@@ -1,0 +1,10 @@
+{
+  "id": "ai-shot-video-prompt",
+  "name": "AI Shot Video Prompt",
+  "version": "0.8.0",
+  "minAppVersion": "1.5.0",
+  "description": "Generate video prompts from Obsidian Canvas shot images and director notes.",
+  "author": "bofeng55",
+  "authorUrl": "",
+  "isDesktopOnly": false
+}
