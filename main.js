@@ -1,8 +1,10 @@
 /* eslint-disable */
 const global = globalThis;
+var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
 var __export = (target, all) => {
   for (var name in all)
@@ -16,6 +18,14 @@ var __copyProps = (to, from, except, desc) => {
   }
   return to;
 };
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
 // main.ts
@@ -25,6 +35,9 @@ __export(main_exports, {
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
+var import_node_child_process = require("node:child_process");
+var import_node_fs = require("node:fs");
+var path = __toESM(require("node:path"));
 var DEFAULT_SETTINGS = {
   promptTemplate: [
     "\u4F60\u662F\u8D44\u6DF1\u5206\u955C\u5BFC\u6F14\u548C\u89C6\u9891\u63D0\u793A\u8BCD\u7F16\u5267\u3002",
@@ -46,7 +59,14 @@ var DEFAULT_SETTINGS = {
   geminiModel: "gemini-3-flash-preview",
   geminiEndpoint: "https://generativelanguage.googleapis.com/v1beta/models",
   imageMaxDimension: 1024,
-  imageJpegQuality: 0.82
+  imageJpegQuality: 0.82,
+  dreaminaCliPath: "dreamina",
+  dreaminaOutputDir: "AI Generated Videos",
+  dreaminaPollIntervalMs: 4e3,
+  dreaminaPollTimeoutSec: 180,
+  dreaminaDefaultDuration: 5,
+  dreaminaText2VideoRatio: "16:9",
+  dreaminaText2VideoModel: "seedance2.0fast"
 };
 var IMAGE_EXTENSIONS = /* @__PURE__ */ new Set([
   "png",
@@ -56,6 +76,12 @@ var IMAGE_EXTENSIONS = /* @__PURE__ */ new Set([
   "gif",
   "bmp",
   "svg"
+]);
+var VIDEO_EXTENSIONS = /* @__PURE__ */ new Set([
+  "mp4",
+  "mov",
+  "webm",
+  "m4v"
 ]);
 var PROMPT_NODE_HEADER = "[AI Video Prompt]";
 var IMAGE_REVERSE_PROMPT_NODE_HEADER = "[AI Image Reverse Prompt]";
@@ -101,6 +127,13 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
   async onload() {
     await this.loadSettings();
     this.addCommand({
+      id: "generate-video-from-selection",
+      name: "\u6839\u636E\u5F53\u524D\u9009\u533A\u751F\u6210\u89C6\u9891",
+      callback: async () => {
+        await this.generateVideoFromActiveSelection();
+      }
+    });
+    this.addCommand({
       id: "generate-single-shot-prompt-node-from-selection",
       name: "\u6839\u636E\u5F53\u524D\u9009\u533A\u751F\u6210\u5355\u955C\u5934\u63D0\u793A\u8BCD",
       callback: async () => {
@@ -135,6 +168,33 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
         await this.generateImageReversePromptFromActiveSelection();
       }
     });
+    this.addCommand({
+      id: "copy-selected-canvas-image",
+      name: "\u590D\u5236 Canvas \u56FE\u7247\u5230\u526A\u8D34\u677F",
+      hotkeys: [{ modifiers: ["Mod"], key: "c" }],
+      checkCallback: (checking) => {
+        const activeEl = document.activeElement;
+        if (activeEl) {
+          const tag = activeEl.tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || activeEl.isContentEditable) {
+            return false;
+          }
+        }
+        const activeLeaf = this.app.workspace.activeLeaf;
+        const canvas = this.getActiveCanvas(activeLeaf);
+        if (!canvas) {
+          return false;
+        }
+        const imageNodes = this.getSelectedImageNodes(canvas);
+        if (imageNodes.length === 0) {
+          return false;
+        }
+        if (!checking) {
+          void this.copyImageNodeToClipboard(imageNodes[0]);
+        }
+        return true;
+      }
+    });
     this.registerEvent(
       this.app.workspace.on("canvas:node-menu", (menu, node) => {
         this.addNodeMenuItem(menu, node);
@@ -162,6 +222,13 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
     const nodeData = node.getData();
     if (this.isGeneratedPromptNode(nodeData)) {
       menu.addItem((item) => {
+        item.setTitle("\u6839\u636E\u5F53\u524D\u63D0\u793A\u8BCD\u751F\u6210\u89C6\u9891");
+        item.setIcon("video");
+        item.onClick(async () => {
+          await this.generateVideoForContext(node.canvas, node);
+        });
+      });
+      menu.addItem((item) => {
         item.setTitle("\u67E5\u770B\u63D0\u793A\u8BCD\u5386\u53F2");
         item.setIcon("history");
         item.onClick(() => {
@@ -180,10 +247,26 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
       }
       return;
     }
-    if (!this.settings.geminiApiKey.trim()) {
-      return;
+    if (nodeData.type === "file" && typeof nodeData.file === "string" && this.isImagePath(nodeData.file)) {
+      menu.addItem((item) => {
+        item.setTitle("\u590D\u5236\u56FE\u7247");
+        item.setIcon("copy");
+        item.onClick(async () => {
+          await this.copyImageNodeToClipboard(node);
+        });
+      });
     }
     if (this.isSupportedAnchorNode(nodeData)) {
+      menu.addItem((item) => {
+        item.setTitle("\u751F\u6210\u89C6\u9891");
+        item.setIcon("video");
+        item.onClick(async () => {
+          await this.generateVideoForContext(node.canvas, node);
+        });
+      });
+      if (!this.settings.geminiApiKey.trim()) {
+        return;
+      }
       menu.addItem((item) => {
         item.setTitle("\u751F\u6210\u5355\u955C\u5934\u63D0\u793A\u8BCD");
         item.setIcon("sparkles");
@@ -210,11 +293,31 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
     }
   }
   addSelectionMenuItem(menu, canvas) {
-    if (!this.settings.geminiApiKey.trim() || canvas.readonly) {
+    if (canvas.readonly) {
       return;
     }
     const selection = canvas.getSelectionData().nodes;
     if (selection.length === 0) {
+      return;
+    }
+    const selectedImageNodes = this.getSelectedImageNodes(canvas);
+    if (selectedImageNodes.length > 0) {
+      menu.addItem((item) => {
+        item.setTitle(selectedImageNodes.length > 1 ? "\u590D\u5236\u56FE\u7247\uFF08\u9996\u5F20\uFF09" : "\u590D\u5236\u56FE\u7247");
+        item.setIcon("copy");
+        item.onClick(async () => {
+          await this.copyImageNodeToClipboard(selectedImageNodes[0]);
+        });
+      });
+    }
+    menu.addItem((item) => {
+      item.setTitle("\u751F\u6210\u89C6\u9891");
+      item.setIcon("video");
+      item.onClick(async () => {
+        await this.generateVideoForContext(canvas);
+      });
+    });
+    if (!this.settings.geminiApiKey.trim()) {
       return;
     }
     menu.addItem((item) => {
@@ -258,6 +361,15 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
       return;
     }
     await this.generatePromptNodeForContext(canvas, mode);
+  }
+  async generateVideoFromActiveSelection() {
+    const activeLeaf = this.app.workspace.activeLeaf;
+    const canvas = this.getActiveCanvas(activeLeaf);
+    if (!canvas) {
+      new import_obsidian.Notice("\u8BF7\u5148\u805A\u7126\u4E00\u4E2A Canvas \u89C6\u56FE\u3002");
+      return;
+    }
+    await this.generateVideoForContext(canvas);
   }
   async revisePromptNodeFromActiveSelection() {
     const activeLeaf = this.app.workspace.activeLeaf;
@@ -307,6 +419,145 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
   }
   isGeneratedPromptNode(node) {
     return node.type === "text" && typeof node.text === "string" ? node.text.trim().startsWith(PROMPT_NODE_HEADER) : false;
+  }
+  async generateVideoForContext(canvas, anchorNode) {
+    var _a, _b;
+    if (canvas.readonly) {
+      new import_obsidian.Notice("\u5F53\u524D Canvas \u5904\u4E8E\u53EA\u8BFB\u72B6\u6001\u3002");
+      return;
+    }
+    const vaultBasePath = this.getVaultBasePath();
+    if (!vaultBasePath) {
+      new import_obsidian.Notice("\u5F53\u524D\u73AF\u5883\u4E0D\u652F\u6301\u8C03\u7528\u672C\u5730 dreamina CLI\u3002\u8BF7\u5728\u684C\u9762\u7AEF Obsidian \u4E2D\u4F7F\u7528\u3002");
+      return;
+    }
+    const activeFile = this.app.workspace.getActiveFile();
+    if (!activeFile || activeFile.extension !== "canvas") {
+      new import_obsidian.Notice("\u8BF7\u5148\u6253\u5F00\u4E00\u4E2A Canvas \u6587\u4EF6\u3002");
+      return;
+    }
+    const canvasData = this.getCanvasData(canvas, activeFile);
+    const promptNode = this.resolveSelectedPromptNode(canvas, anchorNode);
+    const context = promptNode ? (_a = this.resolveShotContext(canvasData, activeFile, canvas, promptNode)) != null ? _a : this.resolveVideoShotContext(canvasData, activeFile, canvas, anchorNode) : this.resolveVideoShotContext(canvasData, activeFile, canvas, anchorNode);
+    if (!context) {
+      new import_obsidian.Notice("\u6CA1\u6709\u89E3\u6790\u51FA\u53EF\u7528\u4E8E\u751F\u6210\u89C6\u9891\u7684\u955C\u5934\u5185\u5BB9\u3002");
+      return;
+    }
+    new import_obsidian.Notice("\u6B63\u5728\u63D0\u4EA4 Dreamina \u89C6\u9891\u4EFB\u52A1...");
+    try {
+      const preparedPrompt = await this.prepareVideoPromptForDreamina(context, activeFile, promptNode);
+      const generatedPromptNode = promptNode != null ? promptNode : this.createPromptTextNode(
+        canvas,
+        (_b = context.anchorNode) != null ? _b : anchorNode,
+        this.formatPromptNodeText(preparedPrompt.prompt),
+        "generated",
+        this.buildPromptHistoryEntries(
+          preparedPrompt.prompt,
+          preparedPrompt.autoGenerated ? "AI \u8865\u5168\u89C6\u9891\u63D0\u793A\u8BCD" : "\u89C6\u9891\u751F\u6210\u4F7F\u7528\u7684\u63D0\u793A\u8BCD"
+        ),
+        {
+          mode: context.mode,
+          sourceNodeIds: context.sourceNodeIds,
+          sourceGroupId: context.sourceGroupId,
+          parentPromptNodeId: null,
+          origin: "generated"
+        }
+      );
+      const videoAsset = await this.generateVideoWithDreamina(context, activeFile, preparedPrompt.prompt);
+      const videoNode = this.createVideoFileNode(canvas, generatedPromptNode, videoAsset.vaultPath);
+      this.linkPromptNodes(canvas, generatedPromptNode, videoNode, "generated");
+      this.requestCanvasSave(canvas);
+      new import_obsidian.Notice("\u89C6\u9891\u5DF2\u751F\u6210\u5E76\u63D2\u5165\u5230 Canvas\u3002");
+    } catch (error) {
+      console.error(error);
+      const message = error instanceof Error ? error.message : "Dreamina \u8BF7\u6C42\u5931\u8D25\u3002";
+      new import_obsidian.Notice(message);
+    }
+  }
+  resolveSelectedPromptNode(canvas, anchorNode) {
+    var _a;
+    if (anchorNode && this.isGeneratedPromptNode(anchorNode.getData())) {
+      return anchorNode;
+    }
+    return (_a = Array.from(canvas.selection.values()).find((node) => this.isGeneratedPromptNode(node.getData()))) != null ? _a : null;
+  }
+  resolveVideoShotContext(canvasData, canvasFile, canvas, anchorNode) {
+    const selectedNodes = canvas.getSelectionData().nodes;
+    const selectedImageCount = selectedNodes.filter(
+      (node) => node.type === "file" && typeof node.file === "string" && this.isImagePath(node.file)
+    ).length;
+    if (selectedImageCount > 1) {
+      return this.resolveGroupShotContext(canvasData, canvasFile, canvas, anchorNode);
+    }
+    const single = this.resolveSingleShotContext(canvasData, canvasFile, canvas, anchorNode);
+    if ((single == null ? void 0 : single.imageNodes.length) || (single == null ? void 0 : single.textNode) || (single == null ? void 0 : single.dialogueText.trim())) {
+      return single;
+    }
+    return this.resolveGroupShotContext(canvasData, canvasFile, canvas, anchorNode);
+  }
+  async prepareVideoPromptForDreamina(context, canvasFile, promptNode) {
+    var _a;
+    if (promptNode && this.isGeneratedPromptNode(promptNode.getData())) {
+      return {
+        prompt: this.stripPromptNodeHeader((_a = promptNode.getData().text) != null ? _a : ""),
+        autoGenerated: false
+      };
+    }
+    const explicitPrompt = this.extractExplicitVideoPrompt(context);
+    if (explicitPrompt) {
+      return {
+        prompt: explicitPrompt,
+        autoGenerated: false
+      };
+    }
+    if (!this.settings.geminiApiKey.trim()) {
+      throw new Error("\u5F53\u524D\u6CA1\u6709\u955C\u5934 prompt\uFF0C\u4E14\u672A\u914D\u7F6E Gemini API Key\uFF0C\u65E0\u6CD5\u6839\u636E\u56FE\u7247\u81EA\u52A8\u8865\u5168\u89C6\u9891\u63D0\u793A\u8BCD\u3002");
+    }
+    const prompt = await this.generateVideoPromptWithGemini(
+      context.imageNodes,
+      context.textNode,
+      canvasFile,
+      context.dialogueText,
+      context.groupNotes
+    );
+    return {
+      prompt,
+      autoGenerated: true
+    };
+  }
+  extractExplicitVideoPrompt(context) {
+    var _a, _b, _c;
+    const parts = [
+      (_c = (_b = (_a = context.textNode) == null ? void 0 : _a.text) == null ? void 0 : _b.trim()) != null ? _c : "",
+      context.groupNotes.trim(),
+      context.dialogueText.trim() ? `\u53F0\u8BCD\uFF1A
+${context.dialogueText.trim()}` : "",
+      this.settings.globalDirection.trim() ? `\u5168\u5C40\u98CE\u683C\uFF1A
+${this.settings.globalDirection.trim()}` : "",
+      this.settings.suffix.trim()
+    ].filter((part) => part.length > 0);
+    const prompt = parts.join("\n\n").trim();
+    return prompt.length > 0 ? prompt : "";
+  }
+  async generateVideoWithDreamina(context, canvasFile, prompt) {
+    const output = await this.ensureDreaminaOutputLocation(canvasFile);
+    const localImagePaths = context.imageNodes.map((node) => this.resolveImageDisplayPath(canvasFile, node.file)).map((vaultPath) => this.getVaultAbsolutePath(vaultPath)).filter((item) => typeof item === "string" && item.length > 0);
+    let task;
+    if (localImagePaths.length === 0) {
+      task = await this.submitTextToVideoTask(prompt);
+    } else if (localImagePaths.length === 1) {
+      task = await this.submitImageToVideoTask(localImagePaths[0], prompt);
+    } else {
+      task = await this.submitMultiImageToVideoTask(localImagePaths, prompt);
+    }
+    if (!task.submitId) {
+      throw new Error(`Dreamina \u672A\u8FD4\u56DE submit_id\u3002
+${(task.stdout || task.stderr).trim()}`);
+    }
+    if (task.genStatus === "fail") {
+      throw new Error(task.failReason || "Dreamina \u63D0\u4EA4\u5931\u8D25\u3002");
+    }
+    return await this.waitForDreaminaVideo(task.submitId, output.absoluteDir, output.vaultDir);
   }
   async generatePromptNodeForContext(canvas, mode, anchorNode) {
     var _a, _b;
@@ -888,6 +1139,311 @@ ${this.settings.globalDirection.trim()}` : "";
       return (_a = part.text) != null ? _a : "";
     }).filter((text) => text.trim().length > 0).join("\n").trim();
   }
+  async submitTextToVideoTask(prompt) {
+    const args = [
+      "text2video",
+      `--prompt=${prompt}`,
+      `--duration=${this.settings.dreaminaDefaultDuration}`,
+      `--ratio=${this.settings.dreaminaText2VideoRatio}`,
+      `--model_version=${this.settings.dreaminaText2VideoModel}`
+    ];
+    return await this.executeDreaminaCommand(args);
+  }
+  async submitImageToVideoTask(imagePath, prompt) {
+    const args = [
+      "image2video",
+      `--image=${imagePath}`,
+      `--prompt=${prompt}`,
+      `--duration=${this.settings.dreaminaDefaultDuration}`
+    ];
+    return await this.executeDreaminaCommand(args);
+  }
+  async submitMultiImageToVideoTask(imagePaths, prompt) {
+    const args = [
+      "multiframe2video",
+      `--images=${imagePaths.join(",")}`
+    ];
+    if (imagePaths.length === 2) {
+      args.push(`--prompt=${prompt}`);
+      args.push(`--duration=${Math.max(2, Math.min(8, this.settings.dreaminaDefaultDuration))}`);
+    } else {
+      for (let index = 0; index < imagePaths.length - 1; index += 1) {
+        args.push(`--transition-prompt=${prompt}`);
+        args.push("--transition-duration=3");
+      }
+    }
+    return await this.executeDreaminaCommand(args);
+  }
+  async waitForDreaminaVideo(submitId, downloadDir, vaultDir) {
+    const startedAt = Date.now();
+    const timeoutMs = Math.max(30, this.settings.dreaminaPollTimeoutSec) * 1e3;
+    while (Date.now() - startedAt < timeoutMs) {
+      const query = await this.queryDreaminaResult(submitId, downloadDir);
+      if (query.genStatus === "success") {
+        const downloaded = await this.findLatestVideoAsset(downloadDir, vaultDir);
+        if (downloaded) {
+          return downloaded;
+        }
+      }
+      if (query.genStatus === "fail") {
+        throw new Error(query.failReason || "Dreamina \u89C6\u9891\u751F\u6210\u5931\u8D25\u3002");
+      }
+      await this.sleep(Math.max(1e3, this.settings.dreaminaPollIntervalMs));
+    }
+    throw new Error(`Dreamina \u89C6\u9891\u751F\u6210\u8D85\u65F6\uFF0Csubmit_id: ${submitId}`);
+  }
+  async queryDreaminaResult(submitId, downloadDir) {
+    return await this.executeDreaminaCommand([
+      "query_result",
+      `--submit_id=${submitId}`,
+      `--download_dir=${downloadDir}`
+    ]);
+  }
+  async executeDreaminaCommand(args) {
+    const cliPath = this.resolveDreaminaCliPath();
+    const result = await new Promise((resolve, reject) => {
+      var _a;
+      (0, import_node_child_process.execFile)(
+        cliPath,
+        args,
+        {
+          cwd: (_a = this.getVaultBasePath()) != null ? _a : void 0,
+          maxBuffer: 1024 * 1024 * 8
+        },
+        (error, stdout, stderr) => {
+          if (error && !stdout && !stderr) {
+            reject(error);
+            return;
+          }
+          resolve({
+            stdout: stdout != null ? stdout : "",
+            stderr: stderr != null ? stderr : ""
+          });
+        }
+      );
+    }).catch((error) => {
+      const message = error instanceof Error ? error.message : "dreamina \u6267\u884C\u5931\u8D25\u3002";
+      throw new Error(`dreamina \u6267\u884C\u5931\u8D25\uFF0C\u8BF7\u786E\u8BA4\u5DF2\u767B\u5F55\u4E14\u547D\u4EE4\u53EF\u7528\u3002
+\u5F53\u524D\u8DEF\u5F84\uFF1A${cliPath}
+${message}`);
+    });
+    const summary = this.parseDreaminaTaskSummary(result.stdout, result.stderr);
+    if (!summary.submitId && /not found|ENOENT|command not found/i.test(`${result.stdout}
+${result.stderr}`)) {
+      throw new Error(`\u627E\u4E0D\u5230 dreamina \u547D\u4EE4\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u91CC\u786E\u8BA4 CLI \u8DEF\u5F84\u3002
+\u5F53\u524D\u8DEF\u5F84\uFF1A${cliPath}
+${result.stderr || result.stdout}`.trim());
+    }
+    return summary;
+  }
+  resolveDreaminaCliPath() {
+    var _a;
+    const configured = this.settings.dreaminaCliPath.trim() || DEFAULT_SETTINGS.dreaminaCliPath;
+    if (configured.includes("/") || configured.includes("\\")) {
+      return this.expandHomePath(configured);
+    }
+    const home = (_a = process.env.HOME) == null ? void 0 : _a.trim();
+    const candidates = [
+      configured,
+      home ? path.join(home, ".local/bin", configured) : "",
+      home ? path.join(home, "bin", configured) : "",
+      `/opt/homebrew/bin/${configured}`,
+      `/usr/local/bin/${configured}`
+    ].filter((item) => item.length > 0);
+    for (const candidate of candidates) {
+      if (candidate === configured) {
+        continue;
+      }
+      if ((0, import_node_fs.existsSync)(candidate)) {
+        return candidate;
+      }
+    }
+    return configured;
+  }
+  expandHomePath(inputPath) {
+    var _a;
+    const home = (_a = process.env.HOME) == null ? void 0 : _a.trim();
+    if (!home) {
+      return inputPath;
+    }
+    if (inputPath === "~") {
+      return home;
+    }
+    if (inputPath.startsWith("~/")) {
+      return path.join(home, inputPath.slice(2));
+    }
+    return inputPath;
+  }
+  parseDreaminaTaskSummary(stdout, stderr) {
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n, _o;
+    const combined = `${stdout}
+${stderr}`;
+    const parsedObjects = this.extractJsonObjects(combined);
+    for (const candidate of parsedObjects) {
+      const submitId2 = (_b = (_a = this.readNestedString(candidate, ["submit_id"])) != null ? _a : this.readNestedString(candidate, ["data", "submit_id"])) != null ? _b : "";
+      const genStatus2 = ((_e = (_d = (_c = this.readNestedString(candidate, ["gen_status"])) != null ? _c : this.readNestedString(candidate, ["data", "gen_status"])) != null ? _d : this.readNestedString(candidate, ["status"])) != null ? _e : "").toLowerCase();
+      const failReason2 = (_g = (_f = this.readNestedString(candidate, ["fail_reason"])) != null ? _f : this.readNestedString(candidate, ["data", "fail_reason"])) != null ? _g : "";
+      if (submitId2 || genStatus2 || failReason2) {
+        return {
+          submitId: submitId2,
+          genStatus: genStatus2,
+          failReason: failReason2,
+          stdout,
+          stderr
+        };
+      }
+    }
+    const submitId = (_i = (_h = combined.match(/submit[_\s-]*id["'\s:=]+([a-zA-Z0-9_-]+)/i)) == null ? void 0 : _h[1]) != null ? _i : "";
+    const genStatus = (_l = (_k = (_j = combined.match(/gen[_\s-]*status["'\s:=]+([a-zA-Z0-9_-]+)/i)) == null ? void 0 : _j[1]) == null ? void 0 : _k.toLowerCase()) != null ? _l : combined.includes("success") ? "success" : combined.includes("querying") ? "querying" : combined.includes("fail") ? "fail" : "";
+    const failReason = (_o = (_n = (_m = combined.match(/fail[_\s-]*reason["'\s:=]+([^\n]+)/i)) == null ? void 0 : _m[1]) == null ? void 0 : _n.trim()) != null ? _o : "";
+    return {
+      submitId,
+      genStatus,
+      failReason,
+      stdout,
+      stderr
+    };
+  }
+  extractJsonObjects(raw) {
+    const candidates = raw.split(/\n+/).map((line) => line.trim()).filter((line) => line.startsWith("{") && line.endsWith("}"));
+    const parsed = [];
+    for (const candidate of candidates) {
+      try {
+        const json = JSON.parse(candidate);
+        if (json && typeof json === "object") {
+          parsed.push(json);
+        }
+      } catch (e) {
+        continue;
+      }
+    }
+    return parsed;
+  }
+  readNestedString(value, pathParts) {
+    let current = value;
+    for (const part of pathParts) {
+      if (!current || typeof current !== "object" || !(part in current)) {
+        return null;
+      }
+      current = current[part];
+    }
+    return typeof current === "string" ? current : null;
+  }
+  async ensureDreaminaOutputLocation(canvasFile) {
+    var _a, _b;
+    const canvasDir = (_b = (_a = canvasFile.parent) == null ? void 0 : _a.path) != null ? _b : "";
+    const requestedDir = this.settings.dreaminaOutputDir.trim() || DEFAULT_SETTINGS.dreaminaOutputDir;
+    const vaultDir = (0, import_obsidian.normalizePath)(canvasDir ? `${canvasDir}/${requestedDir}` : requestedDir);
+    await this.ensureVaultFolder(vaultDir);
+    const absoluteDir = this.getVaultAbsolutePath(vaultDir);
+    if (!absoluteDir) {
+      throw new Error("\u65E0\u6CD5\u89E3\u6790 Vault \u672C\u5730\u8DEF\u5F84\uFF0C\u4E0D\u80FD\u4E0B\u8F7D Dreamina \u89C6\u9891\u6587\u4EF6\u3002");
+    }
+    return {
+      absoluteDir,
+      vaultDir
+    };
+  }
+  async ensureVaultFolder(folderPath) {
+    const normalized = (0, import_obsidian.normalizePath)(folderPath);
+    const existing = this.app.vault.getAbstractFileByPath(normalized);
+    if (existing) {
+      return;
+    }
+    const segments = normalized.split("/").filter((segment) => segment.length > 0);
+    let current = "";
+    for (const segment of segments) {
+      current = current ? `${current}/${segment}` : segment;
+      if (!this.app.vault.getAbstractFileByPath(current)) {
+        await this.app.vault.createFolder(current);
+      }
+    }
+  }
+  async findLatestVideoAsset(downloadDir, vaultDir) {
+    var _a;
+    const adapter = this.app.vault.adapter;
+    const files = await adapter.list(vaultDir).catch(() => ({ files: [] }));
+    const videoFiles = files.files.filter((filePath) => this.isVideoPath(filePath));
+    if (videoFiles.length === 0) {
+      return null;
+    }
+    let bestPath = null;
+    let bestMtime = -1;
+    for (const filePath of videoFiles) {
+      const stat = await adapter.stat(filePath).catch(() => null);
+      const mtime = (_a = stat == null ? void 0 : stat.mtime) != null ? _a : 0;
+      if (mtime > bestMtime) {
+        bestMtime = mtime;
+        bestPath = filePath;
+      }
+    }
+    if (!bestPath) {
+      return null;
+    }
+    const absolutePath = path.join(downloadDir, path.basename(bestPath));
+    return {
+      vaultPath: bestPath,
+      absolutePath
+    };
+  }
+  getVaultBasePath() {
+    const adapter = this.app.vault.adapter;
+    return typeof adapter.getBasePath === "function" ? adapter.getBasePath() : null;
+  }
+  getVaultAbsolutePath(vaultPath) {
+    const basePath = this.getVaultBasePath();
+    if (!basePath) {
+      return null;
+    }
+    return path.join(basePath, vaultPath);
+  }
+  isVideoPath(filePath) {
+    var _a;
+    const extension = (_a = filePath.split(".").pop()) == null ? void 0 : _a.toLowerCase();
+    return extension ? VIDEO_EXTENSIONS.has(extension) : false;
+  }
+  sleep(ms) {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
+  createVideoFileNode(canvas, anchorNode, videoPath) {
+    const pos = {
+      x: anchorNode.x + anchorNode.width + 80,
+      y: anchorNode.y + anchorNode.height + 80
+    };
+    const size = { width: 420, height: 260 };
+    if (canvas.createFileNode) {
+      return canvas.createFileNode({
+        pos,
+        size,
+        file: videoPath,
+        subtype: "video",
+        focus: false
+      });
+    }
+    const id = this.createId();
+    const data = canvas.getData();
+    const nodeData = {
+      id,
+      type: "file",
+      file: videoPath,
+      subtype: "video",
+      x: pos.x,
+      y: pos.y,
+      width: size.width,
+      height: size.height
+    };
+    if (canvas.setData) {
+      canvas.setData({
+        ...data,
+        nodes: [...data.nodes, nodeData]
+      });
+    }
+    const runtimeNode = canvas.nodes.get(id);
+    if (runtimeNode) {
+      return runtimeNode;
+    }
+    throw new Error("\u89C6\u9891\u6587\u4EF6\u5DF2\u5199\u5165 vault\uFF0C\u4F46\u5F53\u524D Canvas \u8FD0\u884C\u65F6\u4E0D\u652F\u6301\u521B\u5EFA\u6587\u4EF6\u8282\u70B9\u3002");
+  }
   createPromptTextNode(canvas, anchorNode, prompt, variant = "generated", historyEntries, meta) {
     var _a, _b, _c;
     const width = 420;
@@ -1090,9 +1646,9 @@ ${this.settings.globalDirection.trim()}` : "";
     }
     return imagePath;
   }
-  isImagePath(path) {
+  isImagePath(path2) {
     var _a;
-    const extension = (_a = path.split(".").pop()) == null ? void 0 : _a.toLowerCase();
+    const extension = (_a = path2.split(".").pop()) == null ? void 0 : _a.toLowerCase();
     return extension ? IMAGE_EXTENSIONS.has(extension) : false;
   }
   replaceTemplateValue(template, token, value) {
@@ -1362,9 +1918,9 @@ ${prompt.trim()}`;
     }
     return btoa(binary);
   }
-  getMimeType(path) {
+  getMimeType(path2) {
     var _a;
-    const extension = (_a = path.split(".").pop()) == null ? void 0 : _a.toLowerCase();
+    const extension = (_a = path2.split(".").pop()) == null ? void 0 : _a.toLowerCase();
     switch (extension) {
       case "png":
         return "image/png";
@@ -1410,8 +1966,8 @@ ${prompt.trim()}`;
     }
     return payloads;
   }
-  async optimizeImageForUpload(buffer, path) {
-    const mimeType = this.getMimeType(path);
+  async optimizeImageForUpload(buffer, path2) {
+    const mimeType = this.getMimeType(path2);
     if (!mimeType.startsWith("image/") || mimeType === "image/svg+xml") {
       return null;
     }
@@ -1459,6 +2015,72 @@ ${prompt.trim()}`;
     } finally {
       URL.revokeObjectURL(url);
     }
+  }
+  getSelectedImageNodes(canvas) {
+    return Array.from(canvas.selection.values()).filter((node) => {
+      const data = node.getData();
+      if (data.type !== "file") {
+        return false;
+      }
+      const file = data.file;
+      return typeof file === "string" && this.isImagePath(file);
+    });
+  }
+  resolveImageFileFromNode(node) {
+    const data = node.getData();
+    if (data.type !== "file") {
+      return null;
+    }
+    const filePath = data.file;
+    if (typeof filePath !== "string" || !this.isImagePath(filePath)) {
+      return null;
+    }
+    const canvasFile = this.app.workspace.getActiveFile();
+    if (!canvasFile) {
+      return null;
+    }
+    const resolvedPath = this.resolveImageDisplayPath(canvasFile, filePath);
+    const file = this.app.vault.getFileByPath(resolvedPath);
+    return file != null ? file : null;
+  }
+  async copyImageNodeToClipboard(node) {
+    const imageFile = this.resolveImageFileFromNode(node);
+    if (!imageFile) {
+      new import_obsidian.Notice("\u672A\u627E\u5230\u8BE5\u8282\u70B9\u5BF9\u5E94\u7684\u56FE\u7247\u6587\u4EF6\u3002");
+      return;
+    }
+    try {
+      const buffer = await this.app.vault.readBinary(imageFile);
+      const mimeType = this.getMimeType(imageFile.path);
+      const pngBlob = await this.ensurePngBlob(buffer, mimeType);
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+      new import_obsidian.Notice(`\u5DF2\u590D\u5236\u56FE\u7247\u5230\u526A\u8D34\u677F\uFF1A${imageFile.name}`);
+    } catch (error) {
+      console.error(error);
+      const message = error instanceof Error ? error.message : "\u590D\u5236\u56FE\u7247\u5931\u8D25\u3002";
+      new import_obsidian.Notice(message);
+    }
+  }
+  async ensurePngBlob(buffer, mimeType) {
+    if (mimeType === "image/png") {
+      return new Blob([buffer], { type: "image/png" });
+    }
+    const image = await this.loadImageElement(buffer, mimeType);
+    const canvasEl = document.createElement("canvas");
+    canvasEl.width = Math.max(1, image.naturalWidth);
+    canvasEl.height = Math.max(1, image.naturalHeight);
+    const ctx = canvasEl.getContext("2d");
+    if (!ctx) {
+      throw new Error("\u65E0\u6CD5\u521B\u5EFA\u753B\u5E03\u4E0A\u4E0B\u6587\u3002");
+    }
+    ctx.drawImage(image, 0, 0);
+    const blob = await new Promise((resolve) => {
+      canvasEl.toBlob(resolve, "image/png");
+    });
+    if (!blob) {
+      throw new Error("\u56FE\u7247\u8F6C\u7801\u4E3A PNG \u5931\u8D25\u3002");
+    }
+    return blob;
   }
 };
 var AiShotVideoPromptSettingTab = class extends import_obsidian.PluginSettingTab {
@@ -1510,6 +2132,52 @@ var AiShotVideoPromptSettingTab = class extends import_obsidian.PluginSettingTab
         await this.plugin.saveSettings();
       })
     );
+    containerEl.createEl("h3", { text: "Dreamina \u89C6\u9891\u751F\u6210" });
+    new import_obsidian.Setting(containerEl).setName("Dreamina CLI path").setDesc("\u9ED8\u8BA4\u662F dreamina\u3002\u4F60\u4E5F\u53EF\u4EE5\u586B\u7EDD\u5BF9\u8DEF\u5F84\u3002").addText(
+      (text) => text.setPlaceholder(DEFAULT_SETTINGS.dreaminaCliPath).setValue(this.plugin.settings.dreaminaCliPath).onChange(async (value) => {
+        this.plugin.settings.dreaminaCliPath = value.trim() || DEFAULT_SETTINGS.dreaminaCliPath;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Dreamina output folder").setDesc("\u89C6\u9891\u4F1A\u4FDD\u5B58\u5230\u5F53\u524D canvas \u540C\u7EA7\u76EE\u5F55\u4E0B\u7684\u8FD9\u4E2A\u5B50\u76EE\u5F55\u3002").addText(
+      (text) => text.setPlaceholder(DEFAULT_SETTINGS.dreaminaOutputDir).setValue(this.plugin.settings.dreaminaOutputDir).onChange(async (value) => {
+        this.plugin.settings.dreaminaOutputDir = value.trim() || DEFAULT_SETTINGS.dreaminaOutputDir;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Dreamina default duration").setDesc("\u9ED8\u8BA4\u89C6\u9891\u65F6\u957F\uFF0C\u6587\u751F\u548C\u5355\u56FE\u751F\u89C6\u9891\u90FD\u4F1A\u7528\u5230\u3002").addText(
+      (text) => text.setPlaceholder(String(DEFAULT_SETTINGS.dreaminaDefaultDuration)).setValue(String(this.plugin.settings.dreaminaDefaultDuration)).onChange(async (value) => {
+        const parsed = Number.parseInt(value, 10);
+        this.plugin.settings.dreaminaDefaultDuration = Number.isFinite(parsed) ? Math.min(15, Math.max(4, parsed)) : DEFAULT_SETTINGS.dreaminaDefaultDuration;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Text-to-video ratio").setDesc("\u53EA\u5BF9\u6CA1\u6709\u53C2\u8003\u56FE\u7684\u7EAF\u6587\u751F\u89C6\u9891\u751F\u6548\u3002").addText(
+      (text) => text.setPlaceholder(DEFAULT_SETTINGS.dreaminaText2VideoRatio).setValue(this.plugin.settings.dreaminaText2VideoRatio).onChange(async (value) => {
+        this.plugin.settings.dreaminaText2VideoRatio = value.trim() || DEFAULT_SETTINGS.dreaminaText2VideoRatio;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Text-to-video model").setDesc("\u9ED8\u8BA4\u7528 seedance2.0fast\u3002\u53EA\u5BF9\u7EAF\u6587\u751F\u89C6\u9891\u751F\u6548\u3002").addText(
+      (text) => text.setPlaceholder(DEFAULT_SETTINGS.dreaminaText2VideoModel).setValue(this.plugin.settings.dreaminaText2VideoModel).onChange(async (value) => {
+        this.plugin.settings.dreaminaText2VideoModel = value.trim() || DEFAULT_SETTINGS.dreaminaText2VideoModel;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Dreamina poll interval (ms)").setDesc("\u8F6E\u8BE2\u67E5\u8BE2\u4EFB\u52A1\u7ED3\u679C\u7684\u65F6\u95F4\u95F4\u9694\u3002").addText(
+      (text) => text.setPlaceholder(String(DEFAULT_SETTINGS.dreaminaPollIntervalMs)).setValue(String(this.plugin.settings.dreaminaPollIntervalMs)).onChange(async (value) => {
+        const parsed = Number.parseInt(value, 10);
+        this.plugin.settings.dreaminaPollIntervalMs = Number.isFinite(parsed) ? Math.max(1e3, parsed) : DEFAULT_SETTINGS.dreaminaPollIntervalMs;
+        await this.plugin.saveSettings();
+      })
+    );
+    new import_obsidian.Setting(containerEl).setName("Dreamina poll timeout (sec)").setDesc("\u8D85\u8FC7\u8FD9\u4E2A\u65F6\u95F4\u8FD8\u6CA1\u5B8C\u6210\uFF0C\u5C31\u505C\u6B62\u7B49\u5F85\u3002").addText(
+      (text) => text.setPlaceholder(String(DEFAULT_SETTINGS.dreaminaPollTimeoutSec)).setValue(String(this.plugin.settings.dreaminaPollTimeoutSec)).onChange(async (value) => {
+        const parsed = Number.parseInt(value, 10);
+        this.plugin.settings.dreaminaPollTimeoutSec = Number.isFinite(parsed) ? Math.max(30, parsed) : DEFAULT_SETTINGS.dreaminaPollTimeoutSec;
+        await this.plugin.saveSettings();
+      })
+    );
     new import_obsidian.Setting(containerEl).setName("Prompt template").setDesc("\u53EF\u7528\u53D8\u91CF: {{image}} \u548C {{direction}}\u3002").addTextArea((text) => {
       text.setPlaceholder(DEFAULT_SETTINGS.promptTemplate).setValue(this.plugin.settings.promptTemplate).onChange(async (value) => {
         this.plugin.settings.promptTemplate = value.trim() || DEFAULT_SETTINGS.promptTemplate;
@@ -1527,7 +2195,7 @@ var AiShotVideoPromptSettingTab = class extends import_obsidian.PluginSettingTab
     });
     containerEl.createEl("p", {
       cls: "ai-shot-video-prompt__hint",
-      text: "\u5F53\u524D\u7248\u672C\u9ED8\u8BA4\u4F18\u5148\u6309\u8FDE\u7EBF\u5339\u914D\u56FE\u7247\u548C\u6587\u672C\uFF1B\u6CA1\u6709\u8FDE\u7EBF\u65F6\uFF0C\u9000\u56DE\u5230\u6309\u7A7A\u95F4\u8DDD\u79BB\u6700\u8FD1\u7684\u6587\u672C\u8282\u70B9\u914D\u5BF9\u3002"
+      text: "\u5F53\u524D\u7248\u672C\u9ED8\u8BA4\u4F18\u5148\u6309\u8FDE\u7EBF\u5339\u914D\u56FE\u7247\u548C\u6587\u672C\uFF1B\u6CA1\u6709\u8FDE\u7EBF\u65F6\uFF0C\u9000\u56DE\u5230\u6309\u7A7A\u95F4\u8DDD\u79BB\u6700\u8FD1\u7684\u6587\u672C\u8282\u70B9\u914D\u5BF9\u3002\u4F7F\u7528 Dreamina \u524D\u8BF7\u5148\u5728\u7CFB\u7EDF\u91CC\u5B8C\u6210 dreamina login\u3002"
     });
   }
 };
