@@ -345,33 +345,46 @@ export default class AiShotVideoPromptPlugin extends Plugin {
     this.addCommand({
       id: "copy-selected-canvas-image",
       name: "复制 Canvas 图片到剪贴板",
-      hotkeys: [{ modifiers: ["Mod"], key: "c" }],
       checkCallback: (checking: boolean) => {
-        const activeEl = document.activeElement as HTMLElement | null;
-        if (activeEl) {
-          const tag = activeEl.tagName;
-          if (tag === "INPUT" || tag === "TEXTAREA" || activeEl.isContentEditable) {
-            return false;
-          }
-        }
-
-        const activeLeaf = this.app.workspace.activeLeaf;
-        const canvas = this.getActiveCanvas(activeLeaf);
-        if (!canvas) {
+        const target = this.findCopyableImageNode();
+        if (!target) {
           return false;
         }
-
-        const imageNodes = this.getSelectedImageNodes(canvas);
-        if (imageNodes.length === 0) {
-          return false;
-        }
-
         if (!checking) {
-          void this.copyImageNodeToClipboard(imageNodes[0]);
+          void this.copyImageNodeToClipboard(target);
         }
         return true;
       },
     });
+
+    this.registerDomEvent(
+      document,
+      "keydown",
+      (evt: KeyboardEvent) => {
+        if (evt.defaultPrevented) return;
+        if (evt.key !== "c" && evt.key !== "C") return;
+        if (!(evt.metaKey || evt.ctrlKey)) return;
+        if (evt.altKey || evt.shiftKey) return;
+
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (activeEl) {
+          const tag = activeEl.tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || activeEl.isContentEditable) {
+            return;
+          }
+        }
+
+        const target = this.findCopyableImageNode();
+        if (!target) {
+          return;
+        }
+
+        evt.preventDefault();
+        evt.stopPropagation();
+        void this.copyImageNodeToClipboard(target);
+      },
+      { capture: true },
+    );
 
     this.registerEvent(
       this.app.workspace.on("canvas:node-menu", (menu: Menu, node: CanvasRuntimeNode) => {
@@ -2618,6 +2631,16 @@ export default class AiShotVideoPromptPlugin extends Plugin {
     } finally {
       URL.revokeObjectURL(url);
     }
+  }
+
+  private findCopyableImageNode(): CanvasRuntimeNode | null {
+    const activeLeaf = this.app.workspace.activeLeaf;
+    const canvas = this.getActiveCanvas(activeLeaf);
+    if (!canvas) {
+      return null;
+    }
+    const imageNodes = this.getSelectedImageNodes(canvas);
+    return imageNodes[0] ?? null;
   }
 
   private getSelectedImageNodes(canvas: CanvasRuntime): CanvasRuntimeNode[] {

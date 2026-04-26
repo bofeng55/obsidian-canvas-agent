@@ -171,30 +171,42 @@ var AiShotVideoPromptPlugin = class extends import_obsidian.Plugin {
     this.addCommand({
       id: "copy-selected-canvas-image",
       name: "\u590D\u5236 Canvas \u56FE\u7247\u5230\u526A\u8D34\u677F",
-      hotkeys: [{ modifiers: ["Mod"], key: "c" }],
       checkCallback: (checking) => {
-        const activeEl = document.activeElement;
-        if (activeEl) {
-          const tag = activeEl.tagName;
-          if (tag === "INPUT" || tag === "TEXTAREA" || activeEl.isContentEditable) {
-            return false;
-          }
-        }
-        const activeLeaf = this.app.workspace.activeLeaf;
-        const canvas = this.getActiveCanvas(activeLeaf);
-        if (!canvas) {
-          return false;
-        }
-        const imageNodes = this.getSelectedImageNodes(canvas);
-        if (imageNodes.length === 0) {
+        const target = this.findCopyableImageNode();
+        if (!target) {
           return false;
         }
         if (!checking) {
-          void this.copyImageNodeToClipboard(imageNodes[0]);
+          void this.copyImageNodeToClipboard(target);
         }
         return true;
       }
     });
+    this.registerDomEvent(
+      document,
+      "keydown",
+      (evt) => {
+        if (evt.defaultPrevented) return;
+        if (evt.key !== "c" && evt.key !== "C") return;
+        if (!(evt.metaKey || evt.ctrlKey)) return;
+        if (evt.altKey || evt.shiftKey) return;
+        const activeEl = document.activeElement;
+        if (activeEl) {
+          const tag = activeEl.tagName;
+          if (tag === "INPUT" || tag === "TEXTAREA" || activeEl.isContentEditable) {
+            return;
+          }
+        }
+        const target = this.findCopyableImageNode();
+        if (!target) {
+          return;
+        }
+        evt.preventDefault();
+        evt.stopPropagation();
+        void this.copyImageNodeToClipboard(target);
+      },
+      { capture: true }
+    );
     this.registerEvent(
       this.app.workspace.on("canvas:node-menu", (menu, node) => {
         this.addNodeMenuItem(menu, node);
@@ -2015,6 +2027,16 @@ ${prompt.trim()}`;
     } finally {
       URL.revokeObjectURL(url);
     }
+  }
+  findCopyableImageNode() {
+    var _a;
+    const activeLeaf = this.app.workspace.activeLeaf;
+    const canvas = this.getActiveCanvas(activeLeaf);
+    if (!canvas) {
+      return null;
+    }
+    const imageNodes = this.getSelectedImageNodes(canvas);
+    return (_a = imageNodes[0]) != null ? _a : null;
   }
   getSelectedImageNodes(canvas) {
     return Array.from(canvas.selection.values()).filter((node) => {
